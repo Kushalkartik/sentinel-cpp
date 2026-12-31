@@ -185,6 +185,12 @@ std::vector<InvariantViolation> analyze_function_single(
             }
         }
 
+        auto is_db_conn_var = [](const std::string& v) {
+            return v == "conn" || v == "connection" || v == "cursor" || v == "cur" ||
+                   v == "db" || v == "session" || v == "engine" || v == "tx";
+        };
+        bool is_private_helper = (!fn.name.empty() && fn.name[0] == '_' && !fn.is_route_or_handler);
+
         // INV-001: Tainted Command Execution (always dangerous)
         if (is_command_sink(stmt) && active_taint != nullptr) {
             bool guarded = shell_guarded.count(active_var) > 0;
@@ -200,7 +206,7 @@ std::vector<InvariantViolation> analyze_function_single(
 
         // INV-002: Path Traversal Escape
         // Precision rule: record into inter-procedural summary for helpers; emit directly ONLY on external trust boundaries
-        // OR when the function explicitly constructs a child path via `base / rel` without containment guard.
+        // (excluding private _-prefixed non-route helpers) OR when the function explicitly constructs a child path via `base / rel`.
         if (is_path_sink(stmt) && active_taint != nullptr) {
             bool guarded = path_guarded.count(active_var) > 0 || !path_guarded.empty();
             bool path_ctx = looks_like_path_var(active_var) || looks_like_path_var(active_taint->root_param);
@@ -215,7 +221,7 @@ std::vector<InvariantViolation> analyze_function_single(
             if (path_ctx && check_unsat_violation(true, guarded, true)) {
                 auto w = active_taint->trace;
                 w.push_back({stmt.line, "Tainted path '" + active_var + "' reaches '" + stmt.callee + "' with NO dominating containment guard"});
-                bool emit_now = external_boundary || has_join_or_resolve;
+                bool emit_now = (!is_private_helper && external_boundary) || has_join_or_resolve;
                 record_violation(
                     "INV-002", "PathTraversalEscape", "error", stmt.line,
                     "Untrusted path '" + active_taint->root_param + "' reaches filesystem sink '" + stmt.callee + "' without verifying containment under base directory.",
@@ -223,15 +229,26 @@ std::vector<InvariantViolation> analyze_function_single(
             }
         }
 
-        // INV-003: Dynamic SQL Injection
-        if (stmt.callee == ".execute" && stmt.has_dynamic_sql && active_taint != nullptr) {
-            if (check_unsat_violation(true, false, true)) {
-                auto w = active_taint->trace;
-                w.push_back({stmt.line, "Tainted '" + active_var + "' interpolated into dynamic SQL query in '.execute()'"});
+        // INV-003: Dynamic SQL Injection (skip DB connection/cursor receiver objects)
+        if (stmt.callee == ".execute" && stmt.has_dynamic_sql) {
+            const TaintOrigin* sql_taint = nullptr;
+            std::string sql_var;
+            for (const auto& ref : stmt.referenced_vars) {
+                if (is_db_conn_var(ref)) continue;
+                auto it = tainted.find(ref);
+                if (it != tainted.end() && !is_db_conn_var(it->second.root_param)) {
+                    sql_taint = &it->second;
+                    sql_var = ref;
+                    break;
+                }
+            }
+            if (sql_taint != nullptr && check_unsat_violation(true, false, true)) {
+                auto w = sql_taint->trace;
+                w.push_back({stmt.line, "Tainted '" + sql_var + "' interpolated into dynamic SQL query in '.execute()'"});
                 record_violation(
                     "INV-003", "DynamicSQLInjection", "error", stmt.line,
-                    "Untrusted parameter '" + active_taint->root_param + "' is dynamically formatted into SQL '.execute()'.",
-                    ".execute", active_taint, std::move(w), false, true);
+                    "Untrusted parameter '" + sql_taint->root_param + "' is dynamically formatted into SQL '.execute()'.",
+                    ".execute", sql_taint, std::move(w), false, true);
             }
         }
 
@@ -284,7 +301,7 @@ std::vector<InvariantViolation> analyze_function_single(
                 record_violation(
                     "INV-007", "ServerSideRequestForgery", "error", stmt.line,
                     "Untrusted URL parameter '" + active_taint->root_param + "' reaches outbound HTTP request '" + stmt.callee + "' without scheme/host/IP validation.",
-                    stmt.callee, active_taint, std::move(w), false, true);
+                    stmt.callee, active_taint, std::move(w), false, !is_private_helper);
             }
         }
 

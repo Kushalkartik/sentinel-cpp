@@ -266,9 +266,14 @@ StatementIR parse_statement(std::size_t line_no, int indent, const std::string& 
     std::string low = to_lower(cleaned);
 
     // 1. Dominating security guards
-    if (contains_any(low, {"is_relative_to", "commonpath", ".parents", "realpath", "normpath"}) &&
-        (low.rfind("if ", 0) == 0 || low.rfind("assert ", 0) == 0 || low.find("not in") != std::string::npos ||
-         low.find("startswith") != std::string::npos)) {
+    bool is_path_guard_call = contains_any(low, {".relative_to(", "validate_file_path(", "validate_path(", "check_path(", "opener="});
+    bool is_dict_allowlist_guard =
+        (low.rfind("if ", 0) == 0 && (low.find(" in ") != std::string::npos || low.find(" not in ") != std::string::npos) &&
+         contains_any(low, {"self._", "metadata", "registry", "allowlist", "allowed", "store"}));
+    if (is_path_guard_call || is_dict_allowlist_guard ||
+        (contains_any(low, {"is_relative_to", "commonpath", ".parents", "realpath", "normpath"}) &&
+         (low.rfind("if ", 0) == 0 || low.rfind("assert ", 0) == 0 || low.find("not in") != std::string::npos ||
+          low.find("startswith") != std::string::npos))) {
         stmt.kind = StmtKind::Guard;
         stmt.guard_kind = GuardKind::PathContainment;
         stmt.guarded_vars = stmt.referenced_vars;

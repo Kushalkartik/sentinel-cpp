@@ -307,6 +307,54 @@ void test_sarif_and_mcp_protocol() {
     std::cout << "[PASS] SARIF 2.1.0 and JSON-RPC 2.0 MCP server protocol\n";
 }
 
+void test_precision_no_fp_on_real_world_patterns() {
+    sentinel::PythonStructuralParser parser;
+    sentinel::SymbolicInvariantSolver solver;
+
+    // 1. DB connection param `conn` with constant f-string table name must NOT trigger INV-003
+    const std::string sql_conn = R"(
+TABLE = "docs"
+def list_docs(conn):
+    return conn.execute(f"SELECT id FROM {TABLE}").fetchall()
+)";
+    assert(solver.verify_file(parser.parse_source("app/store.py", sql_conn)).empty());
+
+    // 2. UUID dict-key allowlist guard must NOT trigger INV-002
+    const std::string dict_guard = R"(
+from fastapi import FastAPI
+from pathlib import Path
+
+def cleanup(self, file_id: str):
+    if file_id in self._metadata:
+        file_path = Path(self._metadata[file_id]["file_path"])
+        file_path.unlink(missing_ok=True)
+)";
+    assert(solver.verify_file(parser.parse_source("app/attachments.py", dict_guard)).empty());
+
+    // 3. Validated opener wrapper must NOT trigger INV-002
+    const std::string validated_open = R"(
+from fastapi import FastAPI
+
+def open_validated_file(file_path: str):
+    validate_file_path(file_path)
+    return open(file_path, "rb", opener=_open_validated)
+)";
+    assert(solver.verify_file(parser.parse_source("app/utils.py", validated_open)).empty());
+
+    // 4. Private _-prefixed loopback helper must NOT emit standalone INV-007
+    const std::string priv_ssrf = R"(
+from fastapi import FastAPI
+from urllib.request import urlopen
+
+def _callback_looks_like_app(hostname: str):
+    probe_url = f"http://{hostname}:8000/health"
+    return urlopen(probe_url)
+)";
+    assert(solver.verify_file(parser.parse_source("app/oauth.py", priv_ssrf)).empty());
+
+    std::cout << "[PASS] Zero false positives on DB conn, UUID dict allowlist, validated opener, and private helper\n";
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +369,7 @@ int main() {
     test_zero_false_positives_on_cli_examples_and_dunders();
     test_tarjan_scc_cycle_detection();
     test_sarif_and_mcp_protocol();
-    std::cout << "ALL 11 C++20 SENTINEL v0.2 TEST SUITES PASSED!\n";
+    test_precision_no_fp_on_real_world_patterns();
+    std::cout << "ALL 12 C++20 SENTINEL v0.2 TEST SUITES PASSED!\n";
     return 0;
 }
